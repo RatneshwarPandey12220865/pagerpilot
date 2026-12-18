@@ -1,0 +1,8 @@
+{
+  "name": "pagerpilot-demo-service",
+  "private": true,
+  "engines": { "node": ">=22" },
+  "type": "module",
+  "scripts": { "start": "node server.mjs", "loadgen": "node loadgen.mjs" },
+  "dependencies": { "prom-client": "^15.1.3" }
+}

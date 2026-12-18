@@ -1,0 +1,178 @@
+# PagerPilot local environment.
+#
+#   docker compose up -d                       infra + observability + the broken-on-purpose demo services
+#   npm run dev:api / dev:worker / dev:mcp / dev:web    run the apps on the host against it
+#
+#   ALERTMANAGER_TARGET=docker docker compose --profile app up -d --build
+#                                              run the apps in containers as well
+#   docker compose --profile analytics up -d   add ClickHouse (tool-call and alert analytics)
+
+x-app-env: &app-env
+  NODE_ENV: production
+  DATABASE_URL: postgres://pagerpilot:pagerpilot@postgres:5432/pagerpilot
+  REDIS_URL: redis://redis:6379
+  TEMPORAL_ADDRESS: temporal:7233
+  MCP_URL: http://mcp:4400
+  MCP_TOKEN: ${MCP_TOKEN:-dev-mcp-token}
+  JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me}
+  INGEST_TOKEN: ${INGEST_TOKEN:-dev-ingest-token}
+  WEB_ORIGIN: http://localhost:3300
+  API_PUBLIC_URL: http://localhost:4300
+  PROMETHEUS_URL: http://prometheus:9090
+  LOKI_URL: http://loki:3100
+  DEMO_SERVICES: '{"checkout":"http://checkout:5001","payments":"http://payments:5002","inventory":"http://inventory:5003"}'
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+  AGENT_MODEL: ${AGENT_MODEL:-claude-opus-5-5}
+  VOYAGE_API_KEY: ${VOYAGE_API_KEY:-}
+  GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+  GITHUB_REPO: ${GITHUB_REPO:-}
+  SENTRY_TOKEN: ${SENTRY_TOKEN:-}
+  SENTRY_ORG: ${SENTRY_ORG:-}
+  SLACK_BOT_TOKEN: ${SLACK_BOT_TOKEN:-}
+  SLACK_SIGNING_SECRET: ${SLACK_SIGNING_SECRET:-}
+  CLICKHOUSE_URL: ${CLICKHOUSE_URL:-}
+
+services:
+  # ---------------- infrastructure ----------------
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: pagerpilot
+      POSTGRES_PASSWORD: pagerpilot
+      POSTGRES_DB: pagerpilot
+    ports: ["5434:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pagerpilot"]
+      interval: 5s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6381:6379"]
+
+  temporal:
+    image: temporalio/auto-setup:1.25.2
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      DB: postgres12
+      DB_PORT: 5432
+      POSTGRES_USER: pagerpilot
+      POSTGRES_PWD: pagerpilot
+      POSTGRES_SEEDS: postgres
+    ports: ["7233:7233"]
+
+  temporal-ui:
+    image: temporalio/ui:2.31.2
+    depends_on: [temporal]
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+    ports: ["8233:8080"]
+
+  # ---------------- observability ----------------
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    volumes:
+      - ./demo/config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./demo/config/alerts.yml:/etc/prometheus/alerts.yml:ro
+    ports: ["9090:9090"]
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    volumes:
+      # host: alerts go to an API on the host (npm run dev:api). docker: to the api container.
+      - ./demo/config/alertmanager.${ALERTMANAGER_TARGET:-host}.yml:/etc/alertmanager/alertmanager.yml:ro
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    ports: ["9093:9093"]
+
+  loki:
+    image: grafana/loki:3.2.1
+    command: -config.file=/etc/loki/local-config.yaml
+    ports: ["3101:3100"]
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+    volumes:
+      - ./demo/config/grafana/datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
+    ports: ["3301:3000"]
+
+  # ---------------- demo services (break them with: npm run demo:chaos) ----------------
+  inventory:
+    build: ./demo/service
+    environment: { SERVICE_NAME: inventory, PORT: 5003, VERSION: "3.1.0", LOKI_URL: http://loki:3100 }
+    ports: ["5003:5003"]
+
+  payments:
+    build: ./demo/service
+    environment: { SERVICE_NAME: payments, PORT: 5002, VERSION: "2.3.0", DOWNSTREAMS: http://inventory:5003, LOKI_URL: http://loki:3100 }
+    ports: ["5002:5002"]
+
+  checkout:
+    build: ./demo/service
+    environment: { SERVICE_NAME: checkout, PORT: 5001, VERSION: "1.4.0", DOWNSTREAMS: http://payments:5002, LOKI_URL: http://loki:3100 }
+    ports: ["5001:5001"]
+
+  loadgen:
+    build: ./demo/service
+    command: ["node", "loadgen.mjs"]
+    environment: { TARGET: http://checkout:5001, RPS: "8" }
+    depends_on: [checkout]
+
+  # ---------------- optional analytics ----------------
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8
+    profiles: [analytics]
+    ports: ["8123:8123"]
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+
+  # ---------------- PagerPilot itself (profile: app) ----------------
+  migrate:
+    build: { context: ., dockerfile: apps/api/Dockerfile }
+    profiles: [app]
+    command: ["node", "dist/migrate.js"]
+    environment: *app-env
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  api:
+    build: { context: ., dockerfile: apps/api/Dockerfile }
+    profiles: [app]
+    environment: *app-env
+    ports: ["4300:4300"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_started }
+      temporal: { condition: service_started }
+
+  worker:
+    build: { context: ., dockerfile: apps/worker/Dockerfile }
+    profiles: [app]
+    environment: *app-env
+    restart: unless-stopped # waits out Temporal's first-boot schema setup
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      temporal: { condition: service_started }
+      mcp: { condition: service_started }
+
+  mcp:
+    build: { context: ., dockerfile: apps/mcp/Dockerfile }
+    profiles: [app]
+    environment: *app-env
+    ports: ["4400:4400"]
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args: { NEXT_PUBLIC_API_URL: http://localhost:4300 }
+    profiles: [app]
+    ports: ["3300:3300"]
+    depends_on: [api]
+
+volumes:
+  pgdata:

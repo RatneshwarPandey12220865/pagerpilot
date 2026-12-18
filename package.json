@@ -1,0 +1,25 @@
+{
+  "name": "pagerpilot",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Autonomous AI on-call engineer: ingests alerts, investigates with MCP tools, proposes remediation behind human approval, writes postmortems.",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev:api": "npm run dev -w @pagerpilot/api",
+    "dev:worker": "npm run dev -w @pagerpilot/worker",
+    "dev:mcp": "npm run dev -w @pagerpilot/mcp",
+    "dev:web": "npm run dev -w @pagerpilot/web",
+    "build": "npm run build --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "db:generate": "npm run db:generate -w @pagerpilot/core",
+    "db:migrate": "npm run db:migrate -w @pagerpilot/core",
+    "demo:chaos": "node demo/chaos.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

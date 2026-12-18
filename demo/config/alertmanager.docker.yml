@@ -1,0 +1,12 @@
+# Alertmanager -> PagerPilot API running in compose (app profile).
+route:
+  receiver: pagerpilot
+  group_by: [alertname, service]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 1h
+receivers:
+  - name: pagerpilot
+    webhook_configs:
+      - url: http://api:4300/webhooks/alertmanager?token=dev-ingest-token
+        send_resolved: true
